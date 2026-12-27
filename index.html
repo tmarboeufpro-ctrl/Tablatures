@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Mes tablatures</title>
+<style>
+  body { margin:0; font-family:-apple-system,sans-serif; background:#555; }
+  #barre { position:sticky; top:0; background:#eee; padding:8px; display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  button, label.btn { font-size:17px; padding:8px 12px; border:1px solid #999; border-radius:8px; background:#fff; color:#000; }
+  #liste { background:#fff; padding:8px; }
+  #liste div { display:flex; gap:8px; margin:6px 0; }
+  #liste .titre { flex:1; text-align:left; }
+  canvas { display:block; width:100%; margin-bottom:8px; }
+  #compte { position:fixed; top:40%; width:100%; text-align:center; font-size:140px; color:red; pointer-events:none; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<div id="barre">
+  <button id="menu">☰ Morceaux</button>
+  <button id="jouer">▶ Lecture</button>
+  <button id="debut">⏮ Début</button>
+  <span>Vitesse <input id="vitesse" type="range" min="5" max="200" value="30"> <b id="val">30</b></span>
+  <span>Décompte <input id="delai" type="number" min="0" max="15" value="3" style="width:45px;font-size:17px"></span>
+</div>
+<div id="liste">
+  <label class="btn">➕ Importer des PDF<input id="import" type="file" accept="application/pdf" multiple hidden></label>
+  <div id="titres"></div>
+</div>
+<div id="pages"></div>
+<div id="compte"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+let db, noms = [], courant = null, lecture = false, attente = null, pos = 0, avant = 0, demande = 0, verrou = null;
+
+const ouverture = indexedDB.open("tablatures", 1);
+ouverture.onupgradeneeded = () => ouverture.result.createObjectStore("pdf");
+ouverture.onsuccess = () => { db = ouverture.result; lister(); };
+
+function base(mode, action) {
+  return new Promise((ok, erreur) => {
+    const t = db.transaction("pdf", mode);
+    const r = action(t.objectStore("pdf"));
+    t.oncomplete = () => ok(r.result);
+    t.onerror = t.onabort = () => erreur(t.error);
+  });
+}
+
+async function lister() {
+  noms = (await base("readonly", s => s.getAllKeys())).sort((a, b) => a.localeCompare(b, "fr"));
+  $("titres").innerHTML = "";
+  for (const nom of noms) {
+    const ligne = document.createElement("div");
+    const titre = document.createElement("button");
+    titre.className = "titre";
+    titre.textContent = nom.replace(/\.pdf$/i, "");
+    titre.onclick = () => ouvrir(nom);
+    const suppr = document.createElement("button");
+    suppr.textContent = "✕";
+    suppr.onclick = async () => {
+      if (confirm("Retirer " + nom + " de l'iPad ?")) { await base("readwrite", s => s.delete(nom)); lister(); }
+    };
+    ligne.append(titre, suppr);
+    $("titres").append(ligne);
+  }
+}
+
+$("import").onchange = async e => {
+  for (const f of e.target.files) {
+    const donnees = await f.arrayBuffer();
+    await base("readwrite", s => s.put(donnees, f.name));
+  }
+  e.target.value = "";
+  navigator.storage?.persist?.();
+  lister();
+};
+
+async function ouvrir(nom) {
+  pause();
+  const numero = ++demande;
+  courant = nom;
+  $("liste").hidden = true;
+  $("pages").innerHTML = "";
+  regler(localStorage.getItem("v:" + nom) || 30);
+  const donnees = await base("readonly", s => s.get(nom));
+  const doc = await pdfjsLib.getDocument({ data: donnees }).promise;
+  for (let i = 1; i <= doc.numPages && numero === demande; i++) {
+    const page = await doc.getPage(i);
+    const echelle = innerWidth / page.getViewport({ scale: 1 }).width * Math.min(devicePixelRatio, 2);
+    const vue = page.getViewport({ scale: echelle });
+    const c = document.createElement("canvas");
+    c.width = vue.width; c.height = vue.height;
+    await page.render({ canvasContext: c.getContext("2d"), viewport: vue }).promise;
+    if (numero === demande) $("pages").append(c);
+  }
+  scrollTo(0, 0);
+}
+
+function regler(v) {
+  v = Math.min(200, Math.max(5, Number(v)));
+  $("vitesse").value = v;
+  $("val").textContent = v;
+  if (courant) localStorage.setItem("v:" + courant, v);
+}
+
+function pause() {
+  clearTimeout(attente); attente = null; lecture = false;
+  $("compte").textContent = "";
+  $("jouer").textContent = "▶ Lecture";
+  verrou?.release(); verrou = null;
+}
+
+async function jouer() {
+  if (lecture || attente) return pause();
+  if (!courant || !$("liste").hidden) return;
+  $("jouer").textContent = "⏸ Pause";
+  compter(Number($("delai").value));
+  try { verrou = await navigator.wakeLock.request("screen"); } catch {}
+}
+
+function compter(reste) {
+  if (reste > 0) {
+    $("compte").textContent = reste;
+    attente = setTimeout(compter, 1000, reste - 1);
+  } else {
+    attente = null; $("compte").textContent = "";
+    pos = scrollY; avant = performance.now(); lecture = true;
+    requestAnimationFrame(defiler);
+  }
+}
+
+function defiler(t) {
+  if (!lecture) return;
+  if (Math.abs(scrollY - pos) > 3) pos = scrollY;
+  pos += $("vitesse").value * Math.max(0, t - avant) / 1000;
+  avant = t;
+  scrollTo(0, pos);
+  if (innerHeight + scrollY >= document.body.scrollHeight - 2) return pause();
+  requestAnimationFrame(defiler);
+}
+
+$("jouer").onclick = jouer;
+$("pages").onclick = jouer;
+$("debut").onclick = () => { pause(); scrollTo(0, 0); };
+$("menu").onclick = () => { pause(); $("liste").hidden = !$("liste").hidden; scrollTo(0, 0); };
+$("vitesse").oninput = e => regler(e.target.value);
+
+addEventListener("keydown", e => {
+  if (["PageDown", " ", "ArrowRight"].includes(e.key)) jouer();
+  else if (["PageUp", "ArrowLeft"].includes(e.key)) {
+    const suivant = noms[noms.indexOf(courant) + 1];
+    if (suivant) ouvrir(suivant);
+  }
+  else if (e.key === "ArrowUp") regler(+$("vitesse").value + 5);
+  else if (e.key === "ArrowDown") regler(+$("vitesse").value - 5);
+  else return;
+  e.preventDefault();
+});
+
+navigator.serviceWorker?.register("sw.js");
+</script>
+</body>
+</html>
